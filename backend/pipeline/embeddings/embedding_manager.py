@@ -27,6 +27,15 @@ except ImportError:
     HAS_SENTENCE_TRANSFORMERS = False
 
 
+def _l2_normalize(values) -> tuple[float, ...]:
+    """Unit-normalize so inner product (FAISS IndexFlatIP) equals cosine similarity."""
+    vec = tuple(values)
+    norm = sum(x * x for x in vec) ** 0.5
+    if norm == 0:
+        return vec
+    return tuple(x / norm for x in vec)
+
+
 class EmbeddingManager:
     """
     Enterprise Embedding Manager with LRU Cache.
@@ -105,7 +114,7 @@ class EmbeddingManager:
         if self._backend == "fastembed":
             generator = self.model.embed([text])
             vector = next(iter(generator))
-            return tuple(float(x) for x in vector)
+            return _l2_normalize(float(x) for x in vector)
         else:
             embedding = self.model.encode(
                 text,
@@ -145,7 +154,7 @@ class EmbeddingManager:
 
         if self._backend == "fastembed":
             generator = self.model.embed(texts, batch_size=32)
-            return [[float(x) for x in vec] for vec in generator]
+            return [list(_l2_normalize(float(x) for x in vec)) for vec in generator]
         else:
             embeddings = self.model.encode(
                 texts,

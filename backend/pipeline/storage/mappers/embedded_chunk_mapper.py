@@ -45,6 +45,8 @@ class EmbeddedChunkMapper:
 
                 "source": chunk.source,
 
+                "department": chunk.department,
+
                 "metadata": {
 
                     "title": metadata.title,
@@ -131,6 +133,8 @@ class EmbeddedChunkMapper:
             source=chunk_data["source"],
 
             metadata=metadata,
+
+            department=chunk_data.get("department", "") or "",
         )
 
         return EmbeddedChunk(

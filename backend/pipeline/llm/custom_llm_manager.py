@@ -45,7 +45,7 @@ class CustomLLMManager:
     # Public API (mirrors CustomLLMManager / OllamaManager)
     # ------------------------------------------------------------------
 
-    def generate(self, model: str, prompt: str, max_tokens: int = 256) -> str:
+    def generate(self, model: str, prompt: str, max_tokens: int = 1024) -> str:
         """
         Generate a completion synchronously.
 
@@ -76,7 +76,7 @@ class CustomLLMManager:
         self,
         model: str,
         prompt: str,
-        max_tokens: int = 256,
+        max_tokens: int = 1024,
     ) -> Iterator[str]:
         """
         Generate a streaming completion, yielding text chunks.

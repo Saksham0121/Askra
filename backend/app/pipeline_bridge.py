@@ -78,13 +78,13 @@ class PipelineBridge:
             logger.warning(f"Failed to load FAISS index on startup: {exc}")
 
         # ── BM25 sparse retriever ────────────────────────────────────────
-        self._bm25 = BM25Manager(
-            index_path=os.path.join(faiss_dir, "bm25.pkl")
-        )
+        # BM25 is derived data: build it from the chunks FAISS just loaded
+        # (shared objects, no second copy, no pickle file on disk).
+        self._bm25 = BM25Manager()
         try:
-            self._bm25.load()
+            self._bm25.set_chunks(self._faiss.embedded_chunks)
         except Exception as exc:
-            logger.warning(f"Failed to load BM25 index on startup: {exc}")
+            logger.warning(f"Failed to build BM25 index on startup: {exc}")
 
         # ── Hybrid retriever ─────────────────────────────────────────────
         dense_retriever = DenseRetriever(

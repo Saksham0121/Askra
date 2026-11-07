@@ -2,6 +2,7 @@
 Askrab — FastAPI Application Entry Point.
 """
 from __future__ import annotations
+import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager
@@ -21,15 +22,45 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("askrab")
 
 
+async def _backfill_chunk_departments(bridge) -> None:
+    """Stamp pre-RBAC chunks with their document's department so retrieval can filter them."""
+    legacy_ids = {
+        ec.chunk.document_id for ec in bridge.faiss_manager.embedded_chunks if not ec.chunk.department
+    }
+    if not legacy_ids:
+        return
+    from bson import ObjectId
+    from bson.errors import InvalidId
+    from app.database import documents_collection
+
+    oids = []
+    for d in legacy_ids:
+        try:
+            oids.append(ObjectId(d))
+        except (InvalidId, TypeError):
+            pass
+    mapping: dict[str, str] = {}
+    if oids:
+        async for doc in documents_collection().find({"_id": {"$in": oids}}, {"department": 1}):
+            mapping[str(doc["_id"])] = doc.get("department") or "general"
+    updated = await asyncio.to_thread(bridge.faiss_manager.assign_departments, mapping)
+    if updated:
+        bridge.bm25_manager.set_chunks(bridge.faiss_manager.embedded_chunks)
+    logger.info(
+        f"Department backfill: {updated} chunk(s) updated; "
+        f"{len(legacy_ids) - len(mapping)} orphaned document(s) remain admin-only."
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ── Startup ──────────────────────────────────────────────────────────
     logger.info("Askrab starting up...")
     settings = get_settings()
     logger.info(f"Environment: {settings.app_env}")
+    settings.validate_for_runtime()  # refuse insecure defaults in production
 
     # Configure thread pool executor sized appropriately for instance resources
-    import asyncio
     from concurrent.futures import ThreadPoolExecutor
     loop = asyncio.get_running_loop()
     max_workers = getattr(settings, "max_pipeline_workers", 4)
@@ -46,8 +77,9 @@ async def lifespan(app: FastAPI):
 
     # Warm up the pipeline (loads embedding model, FAISS index, Groq client)
     try:
-        get_pipeline_bridge()
+        bridge = get_pipeline_bridge()
         logger.info("Pipeline bridge initialized successfully.")
+        await _backfill_chunk_departments(bridge)
     except Exception as exc:
         logger.error(f"Pipeline bridge initialization failed: {exc}")
 
@@ -66,18 +98,40 @@ app = FastAPI(
     description="Intelligent Agentic RAG System — 7-Layer Pipeline",
     version="1.0.0",
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    # Interactive API docs are an attacker's map; keep them for dev only.
+    docs_url=None if settings.is_production else "/docs",
+    redoc_url=None if settings.is_production else "/redoc",
+    openapi_url=None if settings.is_production else "/openapi.json",
 )
+
+from fastapi.responses import JSONResponse
 
 # ── CORS ─────────────────────────────────────────────────────────────────────
 app.add_middleware(
     CORSMiddleware,
+    # Explicit allow-list only. The previous `allow_origin_regex=https?://.*`
+    # combined with allow_credentials=True let ANY website make authenticated
+    # cross-origin requests on behalf of a logged-in user.
     allow_origins=settings.cors_origins_list,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled error processing {request.method} {request.url.path}: {exc}", exc_info=True)
+    # 500s bypass CORSMiddleware, so add CORS headers ourselves -- but only for allow-listed origins.
+    origin = request.headers.get("origin")
+    headers = {}
+    if origin and origin in settings.cors_origins_list:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error."},
+        headers=headers,
+    )
 
 @app.middleware("http")
 async def path_sanitization_middleware(request: Request, call_next):
@@ -86,6 +140,16 @@ async def path_sanitization_middleware(request: Request, call_next):
         normalized_path = "/" + "/".join(segment for segment in raw_path.split("/") if segment)
         request.scope["path"] = normalized_path
     return await call_next(request)
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if settings.is_production:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 # ── Routers ───────────────────────────────────────────────────────────────────
 app.include_router(auth_router)

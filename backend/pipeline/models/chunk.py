@@ -29,3 +29,6 @@ class Chunk:
     text: str
 
     metadata: DocumentMetadata
+
+    # Access-control scope (empty = legacy/unassigned, visible to admins only).
+    department: str = ""

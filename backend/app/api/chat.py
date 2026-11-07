@@ -4,22 +4,65 @@ Chat API — POST /api/chat and GET /api/chat/stream (SSE).
 from __future__ import annotations
 import asyncio
 import json
+import logging
+import threading
 from datetime import datetime, timezone
 from typing import AsyncGenerator
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from app.auth.dependencies import get_current_user
 from app.auth.models import UserInDB
+from app.auth.rbac import PolicyEngine
+from app.config import get_settings
+from app.ratelimit import RateLimiter
+from pipeline.core.access import set_allowed_departments, reset_allowed_departments
 from app.database import chat_sessions_collection, messages_collection, analytics_collection
 from app.pipeline_bridge import get_pipeline_bridge
 from bson import ObjectId
+from bson.errors import InvalidId
+
+logger = logging.getLogger("askrab")
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
+_MAX_QUERY = get_settings().max_query_chars
+# Each chat turn costs several LLM calls; cap per-user throughput.
+_chat_limiter = RateLimiter(max_calls=30, per_seconds=60)
+
+
+def _oid(value: str) -> ObjectId:
+    try:
+        return ObjectId(value)
+    except (InvalidId, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid session ID format")
+
+
+async def _resolve_session(session_id: str | None, user: UserInDB, query: str) -> str:
+    """Return a session id owned by ``user``; create one if none was given.
+
+    Without the ownership check, a caller could pass someone else's session_id
+    to read that conversation's history (it is fed to the LLM) or write into it.
+    """
+    now = datetime.now(timezone.utc)
+    if session_id:
+        owned = await chat_sessions_collection().find_one(
+            {"_id": _oid(session_id), "user_id": str(user.id)}, {"_id": 1}
+        )
+        if not owned:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return session_id
+    sess = await chat_sessions_collection().insert_one({
+        "user_id": str(user.id),
+        "name": _make_session_name(query),
+        "created_at": now,
+        "updated_at": now,
+    })
+    return str(sess.inserted_id)
+
 
 class ChatRequest(BaseModel):
-    query: str
+    query: str = Field(min_length=1, max_length=_MAX_QUERY)
     direct_rag: bool = False
     session_id: str | None = None
     session_name: str | None = None
@@ -52,6 +95,13 @@ async def _log_message(session_id: str, user_id: str, query: str, result_data: d
         "iterations": result_data.get("iterations", 1),
         "timestamp": datetime.now(timezone.utc),
     })
+    try:
+        await chat_sessions_collection().update_one(
+            {"_id": ObjectId(session_id)},
+            {"$set": {"updated_at": datetime.now(timezone.utc)}},
+        )
+    except Exception:  # never fail a response over a timestamp
+        pass
     await analytics_collection().insert_one({
         "event": "query",
         "user_id": user_id,
@@ -71,21 +121,17 @@ def _make_session_name(query: str) -> str:
 
 @router.post("", response_model=ChatResponse)
 async def chat(body: ChatRequest, current_user: UserInDB = Depends(get_current_user)):
-    bridge = get_pipeline_bridge()
-    # Offload blocking synchronous pipeline execution to worker thread pool
-    result = await asyncio.to_thread(bridge.run, query=body.query, direct_rag=body.direct_rag)
+    _chat_limiter.check(str(current_user.id))
+    session_id = await _resolve_session(body.session_id, current_user, body.query)
 
-    # Ensure / create session
-    session_id = body.session_id
-    if not session_id:
-        now = datetime.now(timezone.utc)
-        sess = await chat_sessions_collection().insert_one({
-            "user_id": str(current_user.id),
-            "name": _make_session_name(body.query),
-            "created_at": now,
-            "updated_at": now,
-        })
-        session_id = str(sess.inserted_id)
+    bridge = get_pipeline_bridge()
+    # Scope retrieval to what this user may read (copied into the worker thread).
+    token = set_allowed_departments(PolicyEngine.get_permitted_departments(current_user))
+    try:
+        # Offload blocking synchronous pipeline execution to worker thread pool
+        result = await asyncio.to_thread(bridge.run, query=body.query, direct_rag=body.direct_rag)
+    finally:
+        reset_allowed_departments(token)
 
     result_data = {
         "answer": result.answer,
@@ -115,29 +161,39 @@ async def _stream_events_offloaded(bridge, query: str, direct_rag: bool, history
     """
     Bridge synchronous bridge.run_stream generator to non-blocking async generator
     by executing the blocking generator in a thread pool and transferring events via an asyncio.Queue.
+
+    If the consumer goes away (client disconnect), ``stop`` tells the producer thread
+    to stop pulling tokens so a pool worker isn't burned on an abandoned request.
     """
     q: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
     _DONE = object()
+    stop = threading.Event()
 
     def _producer():
         try:
             for event in bridge.run_stream(query=query, direct_rag=direct_rag, history=history):
+                if stop.is_set():
+                    break
                 loop.call_soon_threadsafe(q.put_nowait, event)
         except Exception as err:
             loop.call_soon_threadsafe(q.put_nowait, err)
         finally:
             loop.call_soon_threadsafe(q.put_nowait, _DONE)
 
-    asyncio.create_task(asyncio.to_thread(_producer))
+    producer = asyncio.ensure_future(asyncio.to_thread(_producer))  # keep a reference
 
-    while True:
-        item = await q.get()
-        if item is _DONE:
-            break
-        if isinstance(item, Exception):
-            raise item
-        yield item
+    try:
+        while True:
+            item = await q.get()
+            if item is _DONE:
+                break
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        stop.set()
+        del producer
 
 
 async def _sse_generator(
@@ -146,9 +202,11 @@ async def _sse_generator(
     user_id: str,
     session_id: str,
     history: list[dict] | None = None,
+    departments: list[str] | None = None,
 ) -> AsyncGenerator[str, None]:
     bridge = get_pipeline_bridge()
     result_data = {}
+    token = set_allowed_departments(departments or [])
     try:
         async for event in _stream_events_offloaded(bridge, query, direct_rag, history or []):
             if event["type"] == "result":
@@ -177,36 +235,34 @@ async def _sse_generator(
             else:
                 payload = json.dumps(event)
             yield f"data: {payload}\n\n"
-    except Exception as exc:
-        yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
+    except Exception:
+        # Log details server-side; never leak internals (hosts, stack info) to the client.
+        logger.exception("Streaming chat failed")
+        yield f"data: {json.dumps({'type': 'error', 'message': 'Something went wrong while generating the answer. Please try again.'})}\n\n"
     finally:
+        reset_allowed_departments(token)
         if result_data:
-            await _log_message(session_id, user_id, query, result_data)
+            try:
+                await _log_message(session_id, user_id, query, result_data)
+            except Exception:
+                logger.exception("Failed to persist chat message")
 
 
 
 @router.get("/stream")
 async def chat_stream(
-    query: str = Query(..., min_length=1),
+    query: str = Query(..., min_length=1, max_length=_MAX_QUERY),
     direct_rag: bool = Query(False),
     session_id: str | None = Query(None),
     current_user: UserInDB = Depends(get_current_user),
 ):
-    sid = session_id
-    if not sid:
-        now = datetime.now(timezone.utc)
-        sess = await chat_sessions_collection().insert_one({
-            "user_id": str(current_user.id),
-            "name": _make_session_name(query),
-            "created_at": now,
-            "updated_at": now,
-        })
-        sid = str(sess.inserted_id)
+    _chat_limiter.check(str(current_user.id))
+    sid = await _resolve_session(session_id, current_user, query)
 
     # Fetch the last 6 messages from this session to build conversation history
     history: list[dict] = []
     raw_msgs = await messages_collection().find(
-        {"session_id": sid},
+        {"session_id": sid, "user_id": str(current_user.id)},
         {"_id": 0, "query": 1, "answer": 1},
     ).sort("timestamp", -1).limit(6).to_list(length=6)
     for msg in reversed(raw_msgs):  # oldest first
@@ -214,7 +270,10 @@ async def chat_stream(
         history.append({"role": "assistant", "content": msg["answer"]})
 
     return StreamingResponse(
-        _sse_generator(query, direct_rag, str(current_user.id), sid, history),
+        _sse_generator(
+            query, direct_rag, str(current_user.id), sid, history,
+            PolicyEngine.get_permitted_departments(current_user),
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -252,7 +311,7 @@ async def list_sessions(current_user: UserInDB = Depends(get_current_user)):
 
 
 class RenameSessionRequest(BaseModel):
-    name: str
+    name: str = Field(max_length=120)
 
 
 @router.patch("/sessions/{session_id}")
@@ -266,7 +325,7 @@ async def rename_session(
     if not name:
         raise HTTPException(status_code=400, detail="Name cannot be empty")
     result = await chat_sessions_collection().update_one(
-        {"_id": ObjectId(session_id), "user_id": str(current_user.id)},
+        {"_id": _oid(session_id), "user_id": str(current_user.id)},
         {"$set": {"name": name, "updated_at": datetime.now(timezone.utc)}},
     )
     if result.matched_count == 0:
@@ -282,14 +341,14 @@ async def get_session_messages(
     """Fetch all messages for a specific session (owned by current user)."""
     # Verify session ownership
     session = await chat_sessions_collection().find_one({
-        "_id": ObjectId(session_id),
+        "_id": _oid(session_id),
         "user_id": str(current_user.id),
     })
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
     cursor = messages_collection().find(
-        {"session_id": session_id},
+        {"session_id": session_id, "user_id": str(current_user.id)},
         {"_id": 0},
     ).sort("timestamp", 1)
     msgs = await cursor.to_list(length=500)
@@ -303,13 +362,13 @@ async def delete_session(
 ):
     """Delete a chat session and all its messages."""
     result = await chat_sessions_collection().delete_one({
-        "_id": ObjectId(session_id),
+        "_id": _oid(session_id),
         "user_id": str(current_user.id),
     })
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Session not found")
 
     # Also delete all messages belonging to this session
-    await messages_collection().delete_many({"session_id": session_id})
+    await messages_collection().delete_many({"session_id": session_id, "user_id": str(current_user.id)})
     return {"ok": True}
 

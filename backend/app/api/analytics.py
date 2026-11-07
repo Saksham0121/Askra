@@ -19,6 +19,7 @@ async def overview(current_user: UserInDB = Depends(require_manager_or_admin)):
     total_users = await users_collection().count_documents({})
 
     pipeline = [
+        {"$match": {"event": "query"}},
         {"$group": {"_id": None, "avg_latency": {"$avg": "$latency_ms"}, "avg_confidence": {"$avg": "$confidence_score"}}}
     ]
     agg = await analytics_collection().aggregate(pipeline).to_list(1)

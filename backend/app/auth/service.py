@@ -43,7 +43,8 @@ def create_refresh_token(data: dict) -> str:
     return jwt.encode(to_encode, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def decode_token(token: str) -> TokenData:
+def decode_token(token: str, expected_type: str = "access") -> TokenData:
+    """Decode + verify a JWT. ``expected_type`` stops refresh tokens being used as access tokens (and vice versa)."""
     settings = get_settings()
     payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
     user_id: str = payload.get("sub")
@@ -51,4 +52,8 @@ def decode_token(token: str) -> TokenData:
     role: str = payload.get("role")
     if not user_id or not email:
         raise JWTError("Invalid token payload")
-    return TokenData(user_id=user_id, email=email, role=role)
+    if payload.get("type") != expected_type:
+        raise JWTError("Wrong token type")
+    return TokenData(
+        user_id=user_id, email=email, role=role, token_type=payload.get("type", "")
+    )

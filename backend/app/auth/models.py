@@ -45,15 +45,21 @@ class UserPublic(BaseModel):
 # ── Request / Response Schemas ─────────────────────────────────────────────
 class RegisterRequest(BaseModel):
     email: EmailStr
-    full_name: str
-    password: str = Field(min_length=6)
-    department: str = "general"
-    role: str = Role.EMPLOYEE
+    full_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=8, max_length=72)
+    # Accepted for backwards compatibility with older clients but IGNORED:
+    # self-service sign-up always yields a general-department employee.
+    department: str = Field(default="general", max_length=50)
+    role: str = Field(default=Role.EMPLOYEE.value, max_length=20)
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
 
 
 class Token(BaseModel):
@@ -67,10 +73,11 @@ class TokenData(BaseModel):
     user_id: str
     email: str
     role: str
+    token_type: str = "access"
 
 
 class UserUpdateRequest(BaseModel):
-    full_name: Optional[str] = None
-    role: Optional[str] = None
-    department: Optional[str] = None
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    role: Optional[Role] = None
+    department: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,50}$")
     is_active: Optional[bool] = None

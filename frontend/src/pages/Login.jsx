@@ -25,8 +25,8 @@ export default function Login() {
       return;
     }
 
-    if (!form.password || form.password.length < 6) {
-      setError('Password must be at least 6 characters long.');
+    if (!form.password || form.password.length < (mode === 'register' ? 8 : 6)) {
+      setError(`Password must be at least ${mode === 'register' ? 8 : 6} characters long.`);
       return;
     }
 
@@ -47,7 +47,11 @@ export default function Login() {
         setAuth(data.user, data.access_token, data.refresh_token);
         navigate('/chat');
       } else {
-        await api.post('/auth/register', form);
+        await api.post('/auth/register', {
+          email: form.email,
+          password: form.password,
+          full_name: form.full_name,
+        });
         setMode('login');
         setSuccess('Account created successfully! Please sign in.');
       }
@@ -94,40 +98,23 @@ export default function Login() {
                   value={form.full_name} onChange={handleChange} required />
               </div>
 
-              <div className="form-group">
-                <label className="form-label">Organization Role</label>
-                <select className="input" name="role" value={form.role} onChange={handleChange}>
-                  <option value="admin">Admin</option>
-                  <option value="hr">HR</option>
-                  <option value="manager">Manager</option>
-                  <option value="employee">Employee</option>
-                </select>
-              </div>
-
-              {['manager', 'employee'].includes(form.role) && (
-                <div className="form-group">
-                  <label className="form-label">Department Scope</label>
-                  <select className="input" name="department" value={form.department} onChange={handleChange}>
-                    <option value="general">General</option>
-                    <option value="legal">Legal</option>
-                    <option value="hr">HR</option>
-                    <option value="engineering">Engineering</option>
-                    <option value="finance">Finance</option>
-                  </select>
-                </div>
-              )}
+              <p className="form-hint" style={{ fontSize: 12, opacity: 0.7, margin: '0 0 12px' }}>
+                New accounts start as General Employees. An administrator assigns your role and department.
+              </p>
             </>
           )}
 
           <div className="form-group">
             <label className="form-label">Email</label>
             <input className="input" name="email" type="email" placeholder="you@company.com"
+              autoComplete="email"
               value={form.email} onChange={handleChange} required />
           </div>
 
           <div className="form-group">
             <label className="form-label">Password</label>
             <input className="input" name="password" type="password" placeholder="••••••••"
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
               value={form.password} onChange={handleChange} required />
           </div>
 

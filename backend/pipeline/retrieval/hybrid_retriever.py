@@ -5,6 +5,7 @@ Combines dense and sparse retrieval using
 Reciprocal Rank Fusion (RRF).
 """
 
+import contextvars
 from collections import defaultdict
 
 from pipeline.models import EmbeddedChunk
@@ -34,7 +35,7 @@ class HybridRetriever:
 
         self.rrf_k = rrf_k
 
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="askra-retriever")
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="askra-retriever")
 
     # Retrieves relevant documents based on the query.
     def retrieve(
@@ -47,16 +48,20 @@ class HybridRetriever:
         Runs FAISS dense search and BM25 sparse search concurrently.
         """
 
+        # Worker threads don't inherit ContextVars; copy the request's access
+        # scope into each so department filtering applies inside the retrievers.
         dense_future = self._executor.submit(
+            contextvars.copy_context().run,
             self.dense_retriever.retrieve,
             query,
-            top_k=top_k,
+            top_k,
         )
 
         sparse_future = self._executor.submit(
+            contextvars.copy_context().run,
             self.sparse_retriever.retrieve,
             query,
-            top_k=top_k,
+            top_k,
         )
 
         dense_results = dense_future.result()

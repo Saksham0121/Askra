@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 
 from pipeline.agent.base_tool import BaseTool, ToolResult
+from pipeline.core.access import ALL_DEPARTMENTS, get_allowed_departments
 from pipeline.core.logging import LoggerManager
 from pipeline.pipeline.pipeline_result import AnswerSource
 from pipeline.services.ocr_service import OCRService
@@ -176,29 +177,40 @@ class OCRTool(BaseTool):
 
     def _find_target_file(self, query: str) -> Path | None:
         """
-        Find the file to OCR.
+        Find the file to OCR, restricted to what the current user may access.
+
+        Uploads are stored under ``<upload_dir>/<department>/``; only the
+        department folders the caller is allowed to read are searched, so one
+        user's OCR request can never touch another department's files.
 
         Strategy:
         1. Check if the query mentions a specific filename.
-        2. Fall back to the most recently modified scannable file in uploads/.
+        2. Fall back to the most recently modified scannable file.
         """
         upload_dir = Path(self.upload_dir)
         if not upload_dir.exists():
             return None
 
-        # Strategy 1: look for a filename mentioned in the query
-        q_lower = query.lower()
-        for f in upload_dir.iterdir():
-            if f.is_file() and f.suffix.lower() in _SUPPORTED_EXTENSIONS:
-                if f.name.lower() in q_lower or f.stem.lower() in q_lower:
-                    return f
+        allowed = get_allowed_departments()
+        if ALL_DEPARTMENTS in allowed:
+            roots = [upload_dir]
+        else:
+            roots = [upload_dir / d for d in allowed if d.isalnum() or d.replace("_", "").replace("-", "").isalnum()]
 
-        # Strategy 2: most recently modified scannable file
         candidates = [
-            f for f in upload_dir.iterdir()
+            f
+            for root in roots
+            if root.is_dir()
+            for f in root.rglob("*")
             if f.is_file() and f.suffix.lower() in _SUPPORTED_EXTENSIONS
         ]
         if not candidates:
             return None
+
+        q_lower = query.lower()
+        for f in candidates:
+            original = f.name.split("_", 1)[-1].lower()  # strip the unique prefix
+            if original in q_lower or Path(original).stem in q_lower:
+                return f
 
         return max(candidates, key=lambda f: f.stat().st_mtime)

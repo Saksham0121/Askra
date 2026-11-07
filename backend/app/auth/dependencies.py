@@ -31,8 +31,8 @@ async def get_current_user(
         )
 
     try:
-        token_data = decode_token(token)
-    except (JWTError, Exception):
+        token_data = decode_token(token, expected_type="access")
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token",

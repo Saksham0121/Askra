@@ -37,6 +37,7 @@ class ChunkingService:
         self,
         document: Document,
         content: DocumentContent,
+        department: str = "",
     ) -> list[Chunk]:
         """
         Split document into chunks.
@@ -70,6 +71,8 @@ class ChunkingService:
                         text=text,
 
                         metadata=content.metadata,
+
+                        department=department.lower(),
                     )
 
                 )

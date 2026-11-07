@@ -48,7 +48,15 @@ class Settings(BaseSettings):
 
     # ── App ─────────────────────────────────────────────────────────────
     app_env: str = "development"
-    cors_origins: str = "http://localhost:5173,http://localhost:3000"
+    cors_origins: str = "http://localhost:5173,http://localhost:3000,https://askra.sakshamsahu.me"
+
+    # Comma-separated emails that are granted the admin role + all departments on
+    # registration (bootstrap only). Everyone else registers as a general employee.
+    bootstrap_admin_emails: str = ""
+
+    # ── Limits ──────────────────────────────────────────────────────────
+    max_upload_mb: int = 25
+    max_query_chars: int = 4000
 
     # ── File Storage ────────────────────────────────────────────────────
     upload_dir: str = "./uploads"
@@ -67,6 +75,31 @@ class Settings(BaseSettings):
     # ── OCR (Unlimited-OCR via SGLang) ─────────────────────────────────
     ocr_server_url: str = "http://127.0.0.1:10000"
     ocr_enabled: bool = True
+
+    @property
+    def clean_mongodb_uri(self) -> str:
+        """Sanitizes MongoDB URI: strips whitespace, newlines, quotes, and accidental prefixes."""
+        uri = self.mongodb_uri.strip().strip("'\"")
+        if uri.startswith("MONGODB_URI="):
+            uri = uri[len("MONGODB_URI="):].strip().strip("'\"")
+        return "".join(uri.split())
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.lower() in ("production", "prod")
+
+    @property
+    def bootstrap_admin_list(self) -> list[str]:
+        return [e.strip().lower() for e in self.bootstrap_admin_emails.split(",") if e.strip()]
+
+    def validate_for_runtime(self) -> None:
+        """Refuse to boot in production with insecure defaults."""
+        if self.is_production and (
+            self.jwt_secret in ("change-me-in-production", "", "secret") or len(self.jwt_secret) < 32
+        ):
+            raise RuntimeError(
+                "JWT_SECRET must be set to a random value of at least 32 characters in production."
+            )
 
     @property
     def cors_origins_list(self) -> list[str]:
